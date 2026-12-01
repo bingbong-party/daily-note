@@ -115,10 +115,10 @@ namespace DailyNote
             return sb.ToString();
         }
 
-        // High → medium → low → none; same priority keeps insertion order.
+        // Unfinished first, done last; within each: high → medium → low → none, then insertion order.
         public static void Sort(Note n)
         {
-            n.Todos = n.Todos.OrderByDescending(x => x.Priority).ThenBy(x => x.Order).ToList();
+            n.Todos = n.Todos.OrderBy(x => x.Done).ThenByDescending(x => x.Priority).ThenBy(x => x.Order).ToList();
         }
 
         public static int NextOrder(Note n)

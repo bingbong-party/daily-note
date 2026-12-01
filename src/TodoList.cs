@@ -6,20 +6,35 @@ using System.Windows.Forms;
 
 namespace DailyNote
 {
-    // Owner-drawn to-do list: checkbox, wrapped text, 3-square priority gauge on hover,
-    // right-click menu for delete, double-click to edit.
+    // Owner-drawn to-do list: checkbox, wrapped text, 3-square priority gauge
+    // (always shown when a priority is set, on hover otherwise), right-click delete, click text to edit.
     class TodoList : Control
     {
         const TextFormatFlags TextFlags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
 
         Note note;
         readonly List<Rectangle> rows = new List<Rectangle>();
-        int hoverRow = -1, hoverLevel, menuRow = -1, editRow = -1;
+        int hoverRow = -1, hoverLevel, menuRow = -1;
+        // The item being edited is tracked by reference: sorting (e.g. checking a box) moves rows,
+        // and an index would then point at a different item and copy the text onto it.
+        TodoItem editItem;
+        int editRow { get { return editItem == null || note == null ? -1 : note.Todos.IndexOf(editItem); } }
+        public bool IsEditing { get { return editItem != null; } }
+        bool hoverMove, showMove;
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly TextBox editor = new TextBox();
         readonly int lineH;
+        const string MoveText = "오늘로 →";
 
         public event EventHandler Changed;
+        public event Action<TodoItem> MoveToToday;
+
+        // On past days, unfinished items get a "오늘로 →" button on hover.
+        public bool ShowMoveToToday
+        {
+            get { return showMove; }
+            set { if (showMove == value) return; showMove = value; Measure(Width); Invalidate(); }
+        }
 
         public TodoList()
         {
@@ -71,7 +86,21 @@ namespace DailyNote
         int SqGap { get { return Theme.S(3); } }
         int GaugeW { get { return Sq * 3 + SqGap * 2; } }
         int GaugeX { get { return Width - PadX - GaugeW; } }
-        int TextWidthFor(int w) { return Math.Max(Theme.S(40), w - PadX - GaugeW - Theme.S(10) - TextLeft); }
+        int MoveW { get { return TextRenderer.MeasureText(MoveText, Theme.TinyFont).Width + Theme.S(10); } }
+        int MoveH { get { return Theme.S(20); } }
+        int ReservedRight { get { return GaugeW + Theme.S(10) + (showMove ? MoveW + Theme.S(8) : 0); } }
+        int TextWidthFor(int w) { return Math.Max(Theme.S(40), w - PadX - ReservedRight - TextLeft); }
+
+        Rectangle MoveRect(int row)
+        {
+            var r = rows[row];
+            return new Rectangle(GaugeX - Theme.S(8) - MoveW, r.Y + PadY + (lineH - MoveH) / 2, MoveW, MoveH);
+        }
+
+        bool HasMove(int row)
+        {
+            return showMove && row >= 0 && row < note.Todos.Count && !note.Todos[row].Done;
+        }
 
         int Measure(int width)
         {
@@ -145,12 +174,19 @@ namespace DailyNote
                 if (i != editRow)
                 {
                     var tr = new Rectangle(TextLeft, r.Y + PadY, tw, r.Height - PadY * 2);
-                    TextRenderer.DrawText(g, it.Text, it.Done ? Theme.UiFontStrike : Theme.UiFont, tr,
+                    TextRenderer.DrawText(g, it.Text, Theme.UiFont, tr,
                         it.Done ? Theme.TextDone : Theme.Text, TextFlags);
                 }
 
-                // priority gauge (only on the hovered row)
-                if (i == hoverRow && i != editRow)
+                // priority gauge: always when set, otherwise only on the hovered row
+                if (i != editRow && i != hoverRow && it.Priority > 0)
+                {
+                    // not hovered: one square in the priority's color, right-aligned
+                    int gy0 = r.Y + PadY + (lineH - Sq) / 2;
+                    var one = new RectangleF(GaugeX + 2 * (Sq + SqGap), gy0, Sq, Sq);
+                    Theme.FillRound(g, Theme.Gauge[it.Priority - 1], one, Theme.S(2));
+                }
+                if (i != editRow && i == hoverRow)
                 {
                     int level = hoverLevel > 0 ? hoverLevel : it.Priority;
                     int gy = r.Y + PadY + (lineH - Sq) / 2;
@@ -158,6 +194,17 @@ namespace DailyNote
                     {
                         var sq = new RectangleF(GaugeX + j * (Sq + SqGap), gy, Sq, Sq);
                         Theme.FillRound(g, j < level ? Theme.Gauge[j] : Theme.GaugeOff, sq, Theme.S(2));
+                    }
+
+                    if (i == hoverRow && HasMove(i))
+                    {
+                        var mr = MoveRect(i);
+                        var mf = new RectangleF(mr.X + 0.5f, mr.Y + 0.5f, mr.Width - 1, mr.Height - 1);
+                        if (hoverMove) Theme.FillRound(g, Theme.BgButtonHover, mf, Theme.S(5));
+                        Theme.DrawRound(g, Theme.Border, 1f, mf, Theme.S(5));
+                        TextRenderer.DrawText(g, MoveText, Theme.TinyFont, mr, hoverMove ? Color.White : Theme.TextDim,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
                     }
                 }
             }
@@ -190,13 +237,17 @@ namespace DailyNote
         {
             int row = RowAt(e.Location);
             int lv = GaugeAt(row, e.Location);
-            if (row != hoverRow || lv != hoverLevel)
+            bool mv = HasMove(row) && MoveRect(row).Contains(e.Location);
+            if (row != hoverRow || lv != hoverLevel || mv != hoverMove)
             {
                 hoverRow = row;
                 hoverLevel = lv;
+                hoverMove = mv;
                 Invalidate();
             }
-            Cursor = row >= 0 && (lv > 0 || InCheckbox(e.Location)) ? Cursors.Hand : Cursors.Default;
+            Cursor = row < 0 ? Cursors.Default
+                   : lv > 0 || mv || InCheckbox(e.Location) ? Cursors.Hand
+                   : Cursors.IBeam;
             base.OnMouseMove(e);
         }
 
@@ -204,8 +255,16 @@ namespace DailyNote
         {
             hoverRow = -1;
             hoverLevel = 0;
+            hoverMove = false;
             Invalidate();
             base.OnMouseLeave(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            // Any click elsewhere in the list finishes an open edit before rows can move.
+            EndEdit(true);
+            base.OnMouseDown(e);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
@@ -220,7 +279,6 @@ namespace DailyNote
             {
                 int row = RowAt(e.Location);
                 if (row >= 0 && (InCheckbox(e.Location) || GaugeAt(row, e.Location) > 0)) HandleClick(e.Location);
-                else if (row >= 0) BeginEdit(row);
             }
             base.OnMouseDoubleClick(e);
         }
@@ -244,6 +302,11 @@ namespace DailyNote
             int row = RowAt(p);
             if (row < 0) return;
             var it = note.Todos[row];
+            if (HasMove(row) && MoveRect(row).Contains(p))
+            {
+                if (MoveToToday != null) MoveToToday(it);
+                return;
+            }
             int lv = GaugeAt(row, p);
             if (lv > 0)
             {
@@ -254,20 +317,30 @@ namespace DailyNote
             else if (InCheckbox(p))
             {
                 it.Done = !it.Done;
+                NoteFile.Sort(note);
                 RaiseChanged();
             }
+            else BeginEdit(row);
         }
 
         // ---- editing ----
-        public void AddItem(string text)
+        public void AddItem(string text) { AddItem(text, 0); }
+
+        public void AddItem(string text, int priority)
         {
             if (note == null) return;
             var it = new TodoItem();
             it.Text = text;
+            it.Priority = priority;
             it.Order = NoteFile.NextOrder(note);
             note.Todos.Add(it);
             NoteFile.Sort(note);
             RaiseChanged();
+        }
+
+        public void RemoveItem(TodoItem it)
+        {
+            if (note != null && note.Todos.Remove(it)) RaiseChanged();
         }
 
         void DeleteRow(int row)
@@ -280,7 +353,8 @@ namespace DailyNote
         void BeginEdit(int row)
         {
             EndEdit(true);
-            editRow = row;
+            if (row < 0 || row >= note.Todos.Count) return;
+            editItem = note.Todos[row];
             var r = rows[row];
             editor.Bounds = new Rectangle(TextLeft, r.Y + PadY + Math.Max(0, (lineH - editor.PreferredHeight) / 2),
                 TextWidthFor(Width), editor.PreferredHeight);
@@ -295,14 +369,14 @@ namespace DailyNote
 
         void EndEdit(bool commit)
         {
-            if (editRow < 0) return;
-            int row = editRow;
-            editRow = -1;
+            if (editItem == null) return;
+            var item = editItem;
+            editItem = null;
             string t = editor.Text.Trim();
             editor.Visible = false;
-            if (commit && note != null && row < note.Todos.Count && t.Length > 0 && t != note.Todos[row].Text)
+            if (commit && note != null && note.Todos.Contains(item) && t.Length > 0 && t != item.Text)
             {
-                note.Todos[row].Text = t;
+                item.Text = t;
                 RaiseChanged();
                 return;
             }
@@ -323,6 +397,7 @@ namespace DailyNote
                 Point p = PointToClient(Cursor.Position);
                 hoverRow = ClientRectangle.Contains(p) ? RowAt(p) : -1;
                 hoverLevel = GaugeAt(hoverRow, p);
+                hoverMove = HasMove(hoverRow) && MoveRect(hoverRow).Contains(p);
             }
             Invalidate();
             if (Changed != null) Changed(this, EventArgs.Empty);

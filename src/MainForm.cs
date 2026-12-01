@@ -25,7 +25,28 @@ namespace DailyNote
         readonly Timer saveTimer = new Timer();
         readonly Timer watchTimer = new Timer();
         readonly Timer dayTimer = new Timer();
+        readonly Timer rescanTimer = new Timer();
         FileSystemWatcher watcher;
+
+        // Unfinished to-dos from past days, shown on today's page.
+        List<PastItem> pastItems = new List<PastItem>();
+        readonly PastList past = new PastList();
+
+        // Undo: each step holds the note text of every file it touched, as it was before the change
+        // (null = the file did not exist). Cleared when another day is opened or the file reloads.
+        class UndoStep
+        {
+            public List<KeyValuePair<DateTime, string>> Files = new List<KeyValuePair<DateTime, string>>();
+            public bool Memo;
+            public DateTime At;
+        }
+        readonly List<UndoStep> undoSteps = new List<UndoStep>(), redoSteps = new List<UndoStep>();
+        string snapshot;                                   // current note as of the last recorded change
+        List<KeyValuePair<DateTime, string>> extraFiles;   // other files touched by the change in progress
+        bool restoring;
+        const int MaxUndo = 200;
+        // Wanted visibility; Control.Visible reads false until the form itself is shown.
+        bool showToday, showPast;
 
         readonly Panel header = new Panel();
         readonly Panel statusBar = new Panel();
@@ -59,10 +80,12 @@ namespace DailyNote
             Size = new Size(S(400), S(640));
             MinimumSize = new Size(S(300), S(360));
             KeyPreview = true;
+            Icon exeIcon = Theme.ExeIcon();
+            if (exeIcon != null) Icon = exeIcon;
 
             // header: [calendar] date ........ [today]
             header.Dock = DockStyle.Top;
-            header.Height = S(52);
+            header.Height = S(56);
             header.BackColor = Theme.Bg;
             calBtn.Font = Theme.IconFont ?? Theme.UiFont;
             calBtn.Text = Theme.IconFont != null ? "" : "달력";
@@ -109,7 +132,8 @@ namespace DailyNote
             scroll.Controls.Add(content);
             scroll.Resize += delegate { LayoutContent(); };
 
-            todo.Changed += delegate { MarkDirty(); LayoutContent(); };
+            todo.Changed += delegate { MarkDirty(false); LayoutContent(); };
+            todo.MoveToToday += MoveItemToToday;
 
             plus.Text = "+";
             plus.ForeColor = Theme.TextFaint;
@@ -140,7 +164,12 @@ namespace DailyNote
             memo.TextChanged += Memo_TextChanged;
             memo.KeyUp += delegate { EnsureCaretVisible(); };
 
-            content.Controls.AddRange(new Control[] { todo, plus, addBox, divider, memo });
+            past.Visible = false;
+            past.Complete += CompletePast;
+            past.MoveToToday += MovePastToToday;
+            past.OpenDate += d => LoadDate(d);
+
+            content.Controls.AddRange(new Control[] { todo, plus, addBox, past, divider, memo });
 
             // calendar popup floats above everything
             cal.LoadNoteDays = LoadNoteDays;
@@ -159,12 +188,145 @@ namespace DailyNote
             dayTimer.Interval = 30000;
             dayTimer.Tick += delegate
             {
-                if (DateTime.Today != lastToday) { lastToday = DateTime.Today; UpdateHeader(); }
+                // After midnight yesterday becomes a past day: refresh the past list too.
+                if (DateTime.Today != lastToday) { lastToday = DateTime.Today; UpdateHeader(); RescanPending(); }
             };
             lastToday = DateTime.Today;
+            rescanTimer.Interval = 600;
+            rescanTimer.Tick += delegate { rescanTimer.Stop(); RescanPending(); };
 
             Application.AddMessageFilter(this);
-            LoadDate(DateTime.Today);
+            LoadDate(MostRecentNoteDate());
+        }
+
+        // ---------- unfinished past to-dos ----------
+
+        // Reads every past note once. Cloud-only OneDrive files are skipped so the scan
+        // never forces downloads. The list is shown only while today's note is open.
+        void RescanPending()
+        {
+            var list = new List<PastItem>();
+            DateTime today = DateTime.Today;
+            try
+            {
+                var files = Directory.GetFiles(dir, "????-??-??.md");
+                Array.Sort(files);
+                Array.Reverse(files); // newest day first
+                foreach (string f in files)
+                {
+                    DateTime d;
+                    if (!DateTime.TryParseExact(Path.GetFileNameWithoutExtension(f), "yyyy-MM-dd",
+                            CultureInfo.InvariantCulture, DateTimeStyles.None, out d)) continue;
+                    if (d >= today) continue;
+                    FileAttributes a = File.GetAttributes(f);
+                    if (((int)a & 0x400000) != 0 || (a & FileAttributes.Offline) != 0) continue;
+                    string text = d == current && note != null ? null : ReadText(f);
+                    Note n = text != null ? NoteFile.Parse(text) : (d == current ? note : null);
+                    if (n == null) continue;
+                    foreach (var t in n.Todos)
+                        if (!t.Done) { var p = new PastItem(); p.Date = d; p.Item = t; list.Add(p); }
+                }
+            }
+            catch { }
+            pastItems = list;
+            UpdatePast();
+        }
+
+        void UpdatePast()
+        {
+            bool show = current == DateTime.Today && pastItems.Count > 0;
+            past.Items = show ? pastItems : new List<PastItem>();
+            if (show != showPast) { showPast = show; past.Visible = show; }
+            LayoutContent();
+        }
+
+        // Applies a change to a past day's file on disk: finds the same unfinished item by text.
+        bool EditPastFile(PastItem p, Action<Note, TodoItem> change, out string before)
+        {
+            string path = PathFor(p.Date);
+            string t = File.Exists(path) ? ReadText(path) : null;
+            before = t;
+            if (t == null) { SetState("지난 노트를 읽지 못했습니다"); return false; }
+            Note n = NoteFile.Parse(t);
+            TodoItem found = null;
+            foreach (var x in n.Todos)
+                if (!x.Done && x.Text == p.Item.Text) { found = x; break; }
+            if (found == null) { RescanPending(); return false; }
+            change(n, found);
+            NoteFile.Sort(n);
+            try { WriteAtomic(path, NoteFile.Serialize(p.Date, n)); }
+            catch (Exception ex) { SetState("저장 못함: " + ex.Message); return false; }
+            return true;
+        }
+
+        void CompletePast(PastItem p)
+        {
+            string before;
+            if (!EditPastFile(p, (n, it) => it.Done = true, out before)) return;
+            var step = new UndoStep();
+            step.Files.Add(new KeyValuePair<DateTime, string>(p.Date, before));
+            PushUndo(step);
+            RescanPending();
+        }
+
+        void MovePastToToday(PastItem p)
+        {
+            if (current != DateTime.Today) return;
+            string before;
+            if (!EditPastFile(p, (n, it) => n.Todos.Remove(it), out before)) return;
+            extraFiles = new List<KeyValuePair<DateTime, string>> { new KeyValuePair<DateTime, string>(p.Date, before) };
+            todo.AddItem(p.Item.Text, p.Item.Priority);
+            RescanPending();
+        }
+
+        // "오늘로 →": append the item to today's note on disk, then remove it from this past day.
+        void MoveItemToToday(TodoItem it)
+        {
+            DateTime today = DateTime.Today;
+            if (current >= today) return;
+            string path = PathFor(today);
+            Note tn;
+            string todayBefore = null;
+            if (File.Exists(path))
+            {
+                string t = ReadText(path);
+                todayBefore = t;
+                if (t == null) { SetState("오늘 노트를 읽지 못해 옮기지 않았습니다"); return; }
+                tn = NoteFile.Parse(t);
+            }
+            else tn = new Note();
+
+            var copy = new TodoItem();
+            copy.Text = it.Text;
+            copy.Priority = it.Priority;
+            copy.Order = NoteFile.NextOrder(tn);
+            tn.Todos.Add(copy);
+            NoteFile.Sort(tn);
+            try { WriteAtomic(path, NoteFile.Serialize(today, tn)); }
+            catch (Exception ex) { SetState("옮기지 못함: " + ex.Message); return; }
+
+            extraFiles = new List<KeyValuePair<DateTime, string>> { new KeyValuePair<DateTime, string>(today, todayBefore) };
+            todo.RemoveItem(it); // marks this day dirty → saved shortly
+        }
+
+        // On startup open the most recently edited note instead of an empty "today".
+        // Falls back to today when the folder has no notes yet.
+        DateTime MostRecentNoteDate()
+        {
+            DateTime best = DateTime.Today, bestWrite = DateTime.MinValue;
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, "????-??-??.md"))
+                {
+                    DateTime d;
+                    if (!DateTime.TryParseExact(Path.GetFileNameWithoutExtension(f), "yyyy-MM-dd",
+                            CultureInfo.InvariantCulture, DateTimeStyles.None, out d)) continue;
+                    DateTime w = File.GetLastWriteTimeUtc(f);
+                    if (w > bestWrite) { bestWrite = w; best = d; }
+                }
+            }
+            catch { }
+            return best;
         }
 
         // ---------- window lifecycle ----------
@@ -188,6 +350,7 @@ namespace DailyNote
                 watcher.Changed += Watcher_Event;
                 watcher.Created += Watcher_Event;
                 watcher.Renamed += Watcher_Event;
+                watcher.Deleted += Watcher_Event;
                 watcher.EnableRaisingEvents = true;
             }
             catch { watcher = null; }
@@ -197,6 +360,7 @@ namespace DailyNote
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            Theme.ApplySmallExeIcon(Handle);
             addBox.Focus();
         }
 
@@ -233,21 +397,45 @@ namespace DailyNote
             if (keyData == (Keys.Alt | Keys.Left)) { LoadDate(current.AddDays(-1)); return true; }
             if (keyData == (Keys.Alt | Keys.Right)) { LoadDate(current.AddDays(1)); return true; }
             if (keyData == (Keys.Alt | Keys.Home)) { LoadDate(DateTime.Today); return true; }
-            if (keyData == Keys.Escape && cal.Visible) { cal.Visible = false; return true; }
+            bool isUndo = keyData == (Keys.Control | Keys.Z);
+            bool isRedo = keyData == (Keys.Control | Keys.Y) || keyData == (Keys.Control | Keys.Shift | Keys.Z);
+            // The inline editor and a half-typed add box keep their own text-box undo.
+            if ((isUndo || isRedo) && !todo.IsEditing && !(addBox.Focused && addBox.TextLength > 0))
+            {
+                if (isUndo) Undo(); else Redo();
+                return true;
+            }
+            if (keyData == Keys.Escape && cal.Visible)
+            {
+                cal.Visible = false;
+                return true;
+            }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
-        // Close the calendar when clicking anywhere outside it.
+        // Close popups when clicking anywhere outside them (or their button).
         public bool PreFilterMessage(ref Message m)
         {
-            if (cal.Visible && (m.Msg == 0x201 || m.Msg == 0x204 || m.Msg == 0xA1 || m.Msg == 0xA4))
+            if (m.Msg == 0x201 || m.Msg == 0x204 || m.Msg == 0xA1 || m.Msg == 0xA4)
             {
-                Point p = Cursor.Position;
-                if (!cal.RectangleToScreen(cal.ClientRectangle).Contains(p) &&
-                    !calBtn.RectangleToScreen(calBtn.ClientRectangle).Contains(p))
-                    cal.Visible = false;
+                // Use the click's own position (client coords, or screen coords for non-client clicks).
+                long lp = m.LParam.ToInt64();
+                var pt = new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
+                Point p;
+                if (m.Msg == 0xA1 || m.Msg == 0xA4) p = pt;
+                else
+                {
+                    Control c = Control.FromHandle(m.HWnd);
+                    p = c != null ? c.PointToScreen(pt) : Cursor.Position;
+                }
+                if (cal.Visible && !OnScreen(cal, p) && !OnScreen(calBtn, p)) cal.Visible = false;
             }
             return false;
+        }
+
+        static bool OnScreen(Control c, Point screen)
+        {
+            return c.RectangleToScreen(c.ClientRectangle).Contains(screen);
         }
 
         // ---------- layout ----------
@@ -257,7 +445,11 @@ namespace DailyNote
             int cy = header.Height / 2 + S(2);
             calBtn.Location = new Point(S(10), cy - calBtn.Height / 2);
             dateLabel.Location = new Point(calBtn.Right + S(10), cy - dateLabel.Height / 2);
-            todayBtn.Location = new Point(header.Width - S(12) - todayBtn.Width, cy - todayBtn.Height / 2);
+            int right = header.Width - S(12);
+            if (showToday)
+            {
+                todayBtn.Location = new Point(right - todayBtn.Width, cy - todayBtn.Height / 2);
+            }
         }
 
         void LayoutStatus()
@@ -294,6 +486,13 @@ namespace DailyNote
             plus.SetBounds(m + S(8), y, S(15), rowH);
             addBox.SetBounds(boxX, y + (rowH - addBox.PreferredHeight) / 2, inner + m - boxX - S(8), addBox.PreferredHeight);
             y += rowH + S(12);
+
+            if (showPast)
+            {
+                int ph = past.PreferredHeightFor(inner);
+                past.SetBounds(m, y, inner, ph);
+                y += ph + S(12);
+            }
 
             divider.SetBounds(S(20), y, Math.Max(1, w - S(40)), 1);
             y += 1 + S(12);
@@ -341,7 +540,9 @@ namespace DailyNote
         void UpdateHeader()
         {
             dateLabel.Text = NoteFile.Key(current) + " (" + Theme.DayNames[(int)current.DayOfWeek] + ")";
-            todayBtn.Visible = current != DateTime.Today;
+            showToday = current != DateTime.Today;
+            todayBtn.Visible = showToday;
+            todo.ShowMoveToToday = current < DateTime.Today;
             fileLabel.Text = FileName(current);
             LayoutHeader();
             LayoutStatus();
@@ -377,7 +578,7 @@ namespace DailyNote
         {
             if (loading) return;
             note.Memo = memo.Text.Replace("\r\n", "\n");
-            MarkDirty();
+            MarkDirty(true);
             LayoutContent();
             EnsureCaretVisible();
         }
@@ -412,15 +613,95 @@ namespace DailyNote
             memo.Text = n.Memo.Replace("\n", "\r\n");
             if (keepPosition) memo.SelectionStart = Math.Min(sel, memo.TextLength);
             loading = false;
+            snapshot = NoteFile.Serialize(current, n);
+            if (!restoring) { undoSteps.Clear(); redoSteps.Clear(); extraFiles = null; }
 
             int y = -scroll.AutoScrollPosition.Y;
             LayoutContent();
             scroll.AutoScrollPosition = new Point(0, keepPosition ? y : 0);
+            if (current == DateTime.Today && !keepPosition) RescanPending();
+            else UpdatePast();
         }
 
-        void MarkDirty()
+        // ---------- undo ----------
+
+        void RecordUndo(bool memoEdit)
+        {
+            if (restoring) return;
+            string now = NoteFile.Serialize(current, note);
+            if (now == snapshot && extraFiles == null) return;
+            UndoStep top = undoSteps.Count > 0 ? undoSteps[undoSteps.Count - 1] : null;
+            // Typing in the memo is grouped: one step per burst (a 1.5s pause starts a new one).
+            if (memoEdit && extraFiles == null && top != null && top.Memo && (DateTime.Now - top.At).TotalSeconds < 1.5)
+                top.At = DateTime.Now;
+            else
+            {
+                var step = new UndoStep();
+                step.Files.Add(new KeyValuePair<DateTime, string>(current, snapshot));
+                if (extraFiles != null) step.Files.AddRange(extraFiles);
+                step.Memo = memoEdit;
+                PushUndo(step);
+            }
+            snapshot = now;
+            extraFiles = null;
+        }
+
+        void PushUndo(UndoStep step)
+        {
+            step.At = DateTime.Now;
+            undoSteps.Add(step);
+            if (undoSteps.Count > MaxUndo) undoSteps.RemoveAt(0);
+            redoSteps.Clear();
+        }
+
+        void Undo() { Restore(undoSteps, redoSteps, "되돌림"); }
+        void Redo() { Restore(redoSteps, undoSteps, "다시 실행"); }
+
+        // Pops a step, records the present state of the same files on the other list, then restores them.
+        void Restore(List<UndoStep> from, List<UndoStep> to, string state)
+        {
+            if (from.Count == 0) return;
+            todo.CommitEdit();
+            var step = from[from.Count - 1];
+            from.RemoveAt(from.Count - 1);
+
+            var inverse = new UndoStep();
+            inverse.At = DateTime.Now;
+            foreach (var f in step.Files)
+            {
+                string present;
+                if (f.Key == current) present = NoteFile.Serialize(current, note);
+                else present = File.Exists(PathFor(f.Key)) ? ReadText(PathFor(f.Key)) : null;
+                inverse.Files.Add(new KeyValuePair<DateTime, string>(f.Key, present));
+            }
+            to.Add(inverse);
+
+            try
+            {
+                foreach (var f in step.Files)
+                {
+                    if (f.Key == current)
+                    {
+                        restoring = true;
+                        try { ApplyNote(NoteFile.Parse(f.Value ?? ""), knownWriteUtc, lastSavedText, true); }
+                        finally { restoring = false; }
+                        dirty = true;
+                        saveTimer.Stop();
+                        saveTimer.Start();
+                    }
+                    else if (f.Value == null) { if (File.Exists(PathFor(f.Key))) File.Delete(PathFor(f.Key)); }
+                    else WriteAtomic(PathFor(f.Key), f.Value);
+                }
+                SetState(state);
+            }
+            catch (Exception ex) { SetState(state + " 실패: " + ex.Message); }
+            if (current == DateTime.Today) RescanPending();
+        }
+
+        void MarkDirty(bool memoEdit)
         {
             if (loading) return;
+            RecordUndo(memoEdit);
             dirty = true;
             SetState("저장 중…");
             saveTimer.Stop();
@@ -456,14 +737,7 @@ namespace DailyNote
                 }
 
                 string text = NoteFile.Serialize(current, note);
-                string tmp = Path.Combine(dir, "." + key + ".md.tmp");
-                File.WriteAllText(tmp, text, new UTF8Encoding(false));
-                if (exists)
-                {
-                    try { File.Replace(tmp, path, null); }
-                    catch (Exception) { File.Copy(tmp, path, true); File.Delete(tmp); }
-                }
-                else File.Move(tmp, path);
+                WriteAtomic(path, text);
 
                 knownWriteUtc = File.GetLastWriteTimeUtc(path);
                 lastSavedText = text;
@@ -475,6 +749,19 @@ namespace DailyNote
                 SetState("저장 실패: " + ex.Message);
                 saveTimer.Start(); // retry
             }
+        }
+
+        // Write to a hidden temp file first, then swap it in, so a sync never sees a half-written note.
+        void WriteAtomic(string path, string text)
+        {
+            string tmp = Path.Combine(dir, "." + Path.GetFileName(path) + ".tmp");
+            File.WriteAllText(tmp, text, new UTF8Encoding(false));
+            if (File.Exists(path))
+            {
+                try { File.Replace(tmp, path, null); }
+                catch (Exception) { File.Copy(tmp, path, true); File.Delete(tmp); }
+            }
+            else File.Move(tmp, path);
         }
 
         static string ReadText(string path)
@@ -499,6 +786,12 @@ namespace DailyNote
             {
                 watchTimer.Stop();
                 watchTimer.Start();
+            }
+            else
+            {
+                // Another day's note changed (other device, or "오늘로"): refresh the past list.
+                rescanTimer.Stop();
+                rescanTimer.Start();
             }
         }
 

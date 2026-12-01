@@ -33,7 +33,7 @@ namespace DailyNote
         public static readonly string[] DayNames = { "일", "월", "화", "수", "목", "금", "토" };
 
         public static float Scale = 1f;
-        public static Font UiFont, UiFontStrike, DateFont, SmallFont, TinyFont, IconFont, IconSmall;
+        public static Font UiFont, DateFont, SmallFont, TinyFont, IconFont, IconSmall;
 
         public static int S(float px) { return (int)Math.Round(px * Scale); }
 
@@ -41,7 +41,6 @@ namespace DailyNote
         {
             Scale = dpi / 96f;
             UiFont = new Font("Malgun Gothic", 10f);
-            UiFontStrike = new Font(UiFont, FontStyle.Strikeout);
             DateFont = new Font("Malgun Gothic", 12f);
             SmallFont = new Font("Malgun Gothic", 9f);
             TinyFont = new Font("Malgun Gothic", 8.25f);
@@ -102,6 +101,32 @@ namespace DailyNote
                     DwmSetWindowAttribute(hwnd, 19, ref on, 4);
             }
             catch { }
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern uint ExtractIconEx(string file, int index, out IntPtr large, out IntPtr small, uint count);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+
+        // The icon embedded in the exe (/win32icon), reused for the window so the .ico isn't stored twice.
+        static IntPtr exeIconLarge, exeIconSmall;
+
+        public static Icon ExeIcon()
+        {
+            try
+            {
+                if (exeIconLarge == IntPtr.Zero)
+                    ExtractIconEx(Application.ExecutablePath, 0, out exeIconLarge, out exeIconSmall, 1);
+                return exeIconLarge != IntPtr.Zero ? Icon.FromHandle(exeIconLarge) : null;
+            }
+            catch { return null; }
+        }
+
+        // WinForms derives the title-bar icon by shrinking the large one; send the real 16px one instead.
+        public static void ApplySmallExeIcon(IntPtr hwnd)
+        {
+            if (exeIconSmall != IntPtr.Zero) SendMessage(hwnd, 0x0080, IntPtr.Zero, exeIconSmall); // WM_SETICON, ICON_SMALL
         }
 
         public static void DarkScrollBars(IntPtr hwnd)
