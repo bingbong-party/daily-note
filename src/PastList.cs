@@ -25,10 +25,12 @@ namespace DailyNote
         List<PastItem> items = new List<PastItem>();
         readonly List<Rectangle> rows = new List<Rectangle>();
         readonly int lineH;
-        int hoverRow = -1, hoverPart; // part: 1 checkbox, 2 move, 3 date
+        int hoverRow = -1, hoverPart; // part: 1 checkbox, 2 move, 3 date, 4 move-all (header)
 
         public event Action<PastItem> Complete, MoveToToday;
         public event Action<DateTime> OpenDate;
+        public event Action MoveAllToToday;
+        const string MoveAllText = "모두 오늘로 →";
 
         public PastList()
         {
@@ -48,7 +50,13 @@ namespace DailyNote
         int PadY { get { return Theme.S(3); } }
         int Cb { get { return Theme.S(15); } }
         int TextLeft { get { return PadX + Cb + Theme.S(10); } }
-        int HeadH { get { return Theme.S(24); } }
+        int HeadH { get { return Theme.S(28); } }
+
+        Rectangle MoveAllRect()
+        {
+            int w = TextRenderer.MeasureText(MoveAllText, Theme.TinyFont).Width + Theme.S(12);
+            return new Rectangle(Width - PadX - w, (HeadH - MoveH) / 2, w, MoveH);
+        }
         int DateW { get { return TextRenderer.MeasureText("00-00", Theme.TinyFont).Width + Theme.S(6); } }
         int MoveW { get { return TextRenderer.MeasureText(MoveText, Theme.TinyFont).Width + Theme.S(10); } }
         int MoveH { get { return Theme.S(20); } }
@@ -98,6 +106,15 @@ namespace DailyNote
 
             TextRenderer.DrawText(g, "지난 할 일 " + items.Count, Theme.TinyFont,
                 new Rectangle(PadX, 0, Width - PadX * 2, HeadH), Theme.TextDone, OneLine | TextFormatFlags.Left);
+            {
+                var ar = MoveAllRect();
+                var af = new RectangleF(ar.X + 0.5f, ar.Y + 0.5f, ar.Width - 1, ar.Height - 1);
+                bool ah = hoverPart == 4;
+                if (ah) Theme.FillRound(g, Theme.BgButtonHover, af, Theme.S(5));
+                Theme.DrawRound(g, Theme.Border, 1f, af, Theme.S(5));
+                TextRenderer.DrawText(g, MoveAllText, Theme.TinyFont, ar, ah ? Color.White : Theme.TextDim,
+                    OneLine | TextFormatFlags.HorizontalCenter);
+            }
 
             int tw = TextW(Width);
             for (int i = 0; i < items.Count; i++)
@@ -143,6 +160,7 @@ namespace DailyNote
         void Hit(Point p, out int row, out int part)
         {
             row = -1; part = 0;
+            if (items.Count > 0 && MoveAllRect().Contains(p)) { part = 4; return; }
             for (int i = 0; i < rows.Count; i++)
                 if (rows[i].Contains(p)) { row = i; break; }
             if (row < 0) return;
@@ -170,7 +188,8 @@ namespace DailyNote
         {
             int row, part;
             Hit(e.Location, out row, out part);
-            if (e.Button == MouseButtons.Left && row >= 0)
+            if (e.Button == MouseButtons.Left && part == 4 && MoveAllToToday != null) MoveAllToToday();
+            else if (e.Button == MouseButtons.Left && row >= 0)
             {
                 var p = items[row];
                 if (part == 1 && Complete != null) Complete(p);

@@ -167,6 +167,7 @@ namespace DailyNote
             past.Visible = false;
             past.Complete += CompletePast;
             past.MoveToToday += MovePastToToday;
+            past.MoveAllToToday += MoveAllPastToToday;
             past.OpenDate += d => LoadDate(d);
 
             content.Controls.AddRange(new Control[] { todo, plus, addBox, past, divider, memo });
@@ -277,6 +278,53 @@ namespace DailyNote
             extraFiles = new List<KeyValuePair<DateTime, string>> { new KeyValuePair<DateTime, string>(p.Date, before) };
             todo.AddItem(p.Item.Text, p.Item.Priority);
             RescanPending();
+        }
+
+        // "모두 오늘로 →": every listed past item goes into today; each past file is rewritten once,
+        // and the whole move is one undo step.
+        void MoveAllPastToToday()
+        {
+            if (current != DateTime.Today || pastItems.Count == 0) return;
+            var byDate = new SortedDictionary<DateTime, List<PastItem>>(); // oldest day first
+            foreach (var p in pastItems)
+            {
+                List<PastItem> l;
+                if (!byDate.TryGetValue(p.Date, out l)) { l = new List<PastItem>(); byDate[p.Date] = l; }
+                l.Add(p);
+            }
+
+            var moved = new List<TodoItem>();
+            var files = new List<KeyValuePair<DateTime, string>>();
+            int failed = 0;
+            foreach (var kv in byDate)
+            {
+                string path = PathFor(kv.Key);
+                string before = File.Exists(path) ? ReadText(path) : null;
+                if (before == null) { failed += kv.Value.Count; continue; }
+                Note n = NoteFile.Parse(before);
+                var take = new List<TodoItem>();
+                foreach (var p in kv.Value)
+                {
+                    TodoItem found = null;
+                    foreach (var x in n.Todos)
+                        if (!x.Done && x.Text == p.Item.Text && !take.Contains(x)) { found = x; break; }
+                    if (found != null) take.Add(found);
+                }
+                if (take.Count == 0) continue;
+                foreach (var x in take) n.Todos.Remove(x);
+                try { WriteAtomic(path, NoteFile.Serialize(kv.Key, n)); }
+                catch { failed += take.Count; continue; }
+                files.Add(new KeyValuePair<DateTime, string>(kv.Key, before));
+                moved.AddRange(take);
+            }
+
+            if (moved.Count > 0)
+            {
+                extraFiles = files;
+                todo.AddItems(moved);
+            }
+            RescanPending();
+            SetState(failed > 0 ? moved.Count + "개 옮김, " + failed + "개 실패" : moved.Count + "개 옮김");
         }
 
         // "오늘로 →": append the item to today's note on disk, then remove it from this past day.

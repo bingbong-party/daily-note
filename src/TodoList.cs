@@ -344,6 +344,22 @@ namespace DailyNote
             RaiseChanged();
         }
 
+        // Adds several items as one change (one save, one undo step).
+        public void AddItems(IList<TodoItem> src)
+        {
+            if (note == null || src.Count == 0) return;
+            foreach (var x in src)
+            {
+                var it = new TodoItem();
+                it.Text = x.Text;
+                it.Priority = x.Priority;
+                it.Order = NoteFile.NextOrder(note);
+                note.Todos.Add(it);
+            }
+            NoteFile.Sort(note);
+            RaiseChanged();
+        }
+
         public void RemoveItem(TodoItem it)
         {
             if (note != null && note.Todos.Remove(it)) RaiseChanged();
