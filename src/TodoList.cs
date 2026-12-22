@@ -88,7 +88,8 @@ namespace DailyNote
         int GaugeX { get { return Width - PadX - GaugeW; } }
         int MoveW { get { return TextRenderer.MeasureText(MoveText, Theme.TinyFont).Width + Theme.S(10); } }
         int MoveH { get { return Theme.S(20); } }
-        int ReservedRight { get { return GaugeW + Theme.S(10) + (showMove ? MoveW + Theme.S(8) : 0); } }
+        // Only the gauge keeps space beside the text; the "오늘로" button is drawn over the text on hover.
+        int ReservedRight { get { return Sq + Theme.S(10); } } // the one-square priority mark; the full gauge overlays on hover
         int TextWidthFor(int w) { return Math.Max(Theme.S(40), w - PadX - ReservedRight - TextLeft); }
 
         Rectangle MoveRect(int row)
@@ -190,6 +191,8 @@ namespace DailyNote
                 {
                     int level = hoverLevel > 0 ? hoverLevel : it.Priority;
                     int gy = r.Y + PadY + (lineH - Sq) / 2;
+                    using (var cover = new SolidBrush(Theme.BgHover)) // hide text running under the gauge
+                        g.FillRectangle(cover, GaugeX - Theme.S(8), r.Y + PadY, Width - GaugeX + Theme.S(8) - PadX / 2, lineH);
                     for (int j = 0; j < 3; j++)
                     {
                         var sq = new RectangleF(GaugeX + j * (Sq + SqGap), gy, Sq, Sq);
@@ -200,6 +203,9 @@ namespace DailyNote
                     {
                         var mr = MoveRect(i);
                         var mf = new RectangleF(mr.X + 0.5f, mr.Y + 0.5f, mr.Width - 1, mr.Height - 1);
+                    // cover the text underneath with the row's hover color
+                    using (var cover = new SolidBrush(Theme.BgHover))
+                        g.FillRectangle(cover, mr.X - Theme.S(10), mr.Y, mr.Width + Theme.S(10), mr.Height);
                         if (hoverMove) Theme.FillRound(g, Theme.BgButtonHover, mf, Theme.S(5));
                         Theme.DrawRound(g, Theme.Border, 1f, mf, Theme.S(5));
                         TextRenderer.DrawText(g, MoveText, Theme.TinyFont, mr, hoverMove ? Color.White : Theme.TextDim,

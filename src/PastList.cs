@@ -52,7 +52,8 @@ namespace DailyNote
         int DateW { get { return TextRenderer.MeasureText("00-00", Theme.TinyFont).Width + Theme.S(6); } }
         int MoveW { get { return TextRenderer.MeasureText(MoveText, Theme.TinyFont).Width + Theme.S(10); } }
         int MoveH { get { return Theme.S(20); } }
-        int TextW(int w) { return Math.Max(Theme.S(40), w - PadX - DateW - MoveW - Theme.S(16) - TextLeft); }
+        // Room for the date and priority square only; the "오늘로" button is drawn over the text on hover.
+        int TextW(int w) { return Math.Max(Theme.S(40), w - PadX - DateW - Theme.S(18) - TextLeft); }
 
         Rectangle DateRect(int i)
         {
@@ -127,6 +128,9 @@ namespace DailyNote
                 {
                     var mr = MoveRect(i);
                     var mf = new RectangleF(mr.X + 0.5f, mr.Y + 0.5f, mr.Width - 1, mr.Height - 1);
+                    // cover the text underneath with the row's hover color
+                    using (var cover = new SolidBrush(Theme.BgHover))
+                        g.FillRectangle(cover, mr.X - Theme.S(10), mr.Y, mr.Width + Theme.S(10), mr.Height);
                     bool mh = hoverPart == 2;
                     if (mh) Theme.FillRound(g, Theme.BgButtonHover, mf, Theme.S(5));
                     Theme.DrawRound(g, Theme.Border, 1f, mf, Theme.S(5));
